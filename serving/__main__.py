@@ -351,7 +351,7 @@ def main():
     # If you want to set more specific information such as latency, look at config.py and each json file
     if network_backend == 'analytical':
         network=run_paths.network_config
-        binary=os.path.join(astra_sim, "build/astra_analytical/build/AnalyticalAstra/bin/AnalyticalAstra")
+        binary=os.path.join(astra_sim, "build/astra_analytical/build/AstraCongestion/bin/AstraCongestion")
     elif network_backend == 'ns3':
         network=_prepare_ns3_config(astra_sim, run_paths)
         binary=os.path.join(astra_sim, "extern/network_backend/ns-3/build/scratch/ns3.42-AstraSimNetwork-default")

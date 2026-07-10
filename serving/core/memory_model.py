@@ -41,10 +41,28 @@ class MemoryModel():
         self.q_dim = self.n_head * self.head_dim       # total Q projection output dim
         self.kv_dim = self.kv_head * self.head_dim     # total KV projection output dim
         self.vocab_size = self.config['vocab_size']
-        # Accept either the Mistral-style ``num_local_experts`` or the
-        # HF/Qwen-style ``num_experts`` key — profiler configs track
-        # upstream HF naming which varies per family.
-        self.is_moe = 'num_local_experts' in self.config or 'num_experts' in self.config
+        # Accept the Mistral-style ``num_local_experts``, the HF/Qwen-style
+        # ``num_experts``, or the DeepSeek-style ``n_routed_experts`` key —
+        # profiler configs track upstream HF naming which varies per family.
+        self.is_moe = (
+            'num_local_experts' in self.config
+            or 'num_experts' in self.config
+            or 'n_routed_experts' in self.config
+        )
+
+        # MLA (DeepSeek) compressed-KV detection. With Multi-head Latent
+        # Attention the KV cache stores a single latent of
+        # (kv_lora_rank + qk_rope_head_dim) elements per token per layer,
+        # not per-head K and V, so KV sizing uses a dedicated formula
+        # (see get_kv / full_cluster_kv_bytes_per_token).
+        self.kv_lora_rank = self.config.get('kv_lora_rank')
+        self.is_mla = self.kv_lora_rank is not None
+        self.mla_kv_dim = (
+            self.kv_lora_rank + self.config.get('qk_rope_head_dim', 0)
+        ) if self.is_mla else 0
+        # Always-on shared expert (DeepSeek ``n_shared_experts``) runs
+        # alongside the routed experts on every MoE layer.
+        self.has_shared_expert = bool(self.config.get('n_shared_experts', 0))
 
         self.logger = get_logger(self.__class__, node_id=node_id, instance_id=instance_id)
 
@@ -111,7 +129,27 @@ class MemoryModel():
 
         _, embedding, _ = calculate_sizes(self.model, 'embedding', 1, parallel=tp, fp=fp)
         weight += embedding
-        weight += self._get_weight_per_block(tp, ep, fp) * (self.n_layer // pp)
+
+        n_local_layers = self.n_layer // pp
+        if self.is_moe:
+            # Mixed dense/MoE stacks (DeepSeek-V3 ``first_k_dense_replace``)
+            # weigh dense and MoE blocks differently. MoE blocks dominate,
+            # so assume the heaviest PP rank holds as many of them as
+            # possible for a conservative upper bound. A homogeneous MoE
+            # model has zero dense layers and collapses to the original
+            # single-block-type sum.
+            n_dense_total = sum(
+                1 for ln in range(self.n_layer) if _layer_is_dense(self.config, ln)
+            )
+            n_moe_total = self.n_layer - n_dense_total
+            n_moe_local = min(n_local_layers, n_moe_total)
+            n_dense_local = n_local_layers - n_moe_local
+            weight += self._get_weight_per_block(tp, ep, fp, dense_layer=False) * n_moe_local
+            if n_dense_local > 0:
+                weight += self._get_weight_per_block(tp, ep, fp, dense_layer=True) * n_dense_local
+        else:
+            weight += self._get_weight_per_block(tp, ep, fp) * n_local_layers
+
         _, ln_f, _ = calculate_sizes(self.model, 'final_layernorm', 1, parallel=tp, fp=fp)
         weight += ln_f
         _, lm_head, _ = calculate_sizes(self.model, 'lm_head', 1, parallel=tp, fp=fp)
@@ -123,8 +161,14 @@ class MemoryModel():
         )
         return weight
 
-    def _get_weight_per_block(self, tp, ep, fp):
-        """Per-block weight: dense layers use TP, MoE experts use EP."""
+    def _get_weight_per_block(self, tp, ep, fp, dense_layer=False):
+        """Per-block weight: dense layers use TP, MoE experts use EP.
+
+        ``dense_layer`` forces the dense FFN MLP even for an MoE model,
+        used for the leading dense layers of a mixed stack (DeepSeek-V3
+        ``first_k_dense_replace``). MoE blocks additionally carry the
+        always-on shared expert when the model defines one.
+        """
         block_weight = 0
         _, ln_w, _ = calculate_sizes(self.model, 'layernorm', 1, parallel=tp, fp=fp)
         block_weight += ln_w  # input layernorm
@@ -133,9 +177,12 @@ class MemoryModel():
         _, o_w, _ = calculate_sizes(self.model, 'o_proj', 1, parallel=tp, fp=fp)
         block_weight += o_w
         block_weight += ln_w  # post layernorm (same weight size)
-        if self.is_moe:
+        if self.is_moe and not dense_layer:
             _, moe_w, _ = calculate_sizes(self.model, 'moe', 1, parallel=ep, fp=fp)
             block_weight += moe_w
+            if self.has_shared_expert:
+                _, se_w, _ = calculate_sizes(self.model, 'shared_expert', 1, parallel=tp, fp=fp)
+                block_weight += se_w
         else:
             _, ffn1_w, _ = calculate_sizes(self.model, 'gate_up_proj', 1, parallel=tp, fp=fp)
             block_weight += ffn1_w
@@ -148,7 +195,12 @@ class MemoryModel():
         # (kv_head, batch_size, n_embd//n_head, seq_len) per layer
         # return batch_size = 1 to caclulate max batch_size in scheduler
 
-        # K & V multiply 2
+        if self.is_mla:
+            # MLA (DeepSeek) stores one compressed latent of
+            # (kv_lora_rank + qk_rope_head_dim) elements per token per
+            # layer — not per-head and not doubled for K and V.
+            return self.mla_kv_dim * seq * self.n_layer * self.kv_fp // self.num_npus
+        # MHA/GQA: K & V (multiply 2) across kv_dim per layer.
         return 2 * self.kv_dim * seq * self.n_layer * self.kv_fp // self.num_npus
     
     # get the total size of current kv cache for the request
@@ -655,6 +707,32 @@ class MemoryModel():
         return (self.npu_prefix_cache.return_prefix_info(), self.second_tier_prefix_cache.return_prefix_info())
 
         
+def _layer_is_dense(config, layer_num):
+    """Whether transformer layer ``layer_num`` uses a plain dense FFN
+    instead of an MoE block.
+
+    Mirrors HF DeepSeek-V3 layer construction and the general
+    MoE-with-dense-prefix pattern:
+      * layers ``[0, first_k_dense_replace)`` are dense (DeepSeek-V3
+        ``first_k_dense_replace``);
+      * ``moe_layer_freq > 1`` makes only every k-th layer an MoE layer;
+      * layers listed in ``mlp_only_layers`` (Qwen3-MoE style) are dense.
+
+    A homogeneous MoE model (Mixtral / Qwen3-MoE with none of these keys
+    set) returns False for every layer, so its stack is left unchanged.
+    """
+    mlp_only_layers = config.get("mlp_only_layers") or []
+    if layer_num in mlp_only_layers:
+        return True
+    first_k = int(config.get("first_k_dense_replace", 0) or 0)
+    if layer_num < first_k:
+        return True
+    moe_layer_freq = config.get("moe_layer_freq", 1)
+    if moe_layer_freq and int(moe_layer_freq) > 1 and (layer_num % int(moe_layer_freq) != 0):
+        return True
+    return False
+
+
 def full_cluster_kv_bytes_per_token(model, fp, kv_cache_dtype='auto'):
     """Bytes of KV cache per token aggregated over the full TP cluster.
 
@@ -671,6 +749,12 @@ def full_cluster_kv_bytes_per_token(model, fp, kv_cache_dtype='auto'):
     kv_dim = kv_head * head_dim
     n_layer = config['num_hidden_layers']
     kv_fp = 1 if kv_cache_dtype == 'fp8' else fp // 8
+    kv_lora_rank = config.get('kv_lora_rank')
+    if kv_lora_rank is not None:
+        # MLA (DeepSeek): one compressed latent per token per layer of
+        # (kv_lora_rank + qk_rope_head_dim) elements — not per-head, not ×2.
+        mla_kv_dim = kv_lora_rank + config.get('qk_rope_head_dim', 0)
+        return mla_kv_dim * n_layer * kv_fp
     # 2 (K + V) * kv_dim * n_layer * bytes_per_elem
     return 2 * kv_dim * n_layer * kv_fp
 
@@ -693,10 +777,12 @@ def calculate_sizes(model, layer_name, length, kv_len=None, pim=False, parallel=
     kv_dim = kv_head * head_dim     # total KV projection output dim
     ffn_dim = config.get("intermediate_size", config.get("ffn_dim"))  # dense FFN dim
     moe_ffn_dim = config.get("moe_intermediate_size", ffn_dim)  # per-expert FFN dim (may differ from dense)
-    # Same both-name fallback as MemoryModel.__init__ — HF / Qwen use
-    # ``num_experts`` while Mistral uses ``num_local_experts``.
+    # Same fallback chain as MemoryModel.__init__ — Mistral uses
+    # ``num_local_experts``, HF / Qwen use ``num_experts``, DeepSeek uses
+    # ``n_routed_experts``.
     num_local_experts = config.get(
-        "num_local_experts", config.get("num_experts", 1)
+        "num_local_experts",
+        config.get("num_experts", config.get("n_routed_experts", 1)),
     )
 
     p = max(int(parallel), 1)
@@ -783,6 +869,17 @@ def calculate_sizes(model, layer_name, length, kv_len=None, pim=False, parallel=
         input_size = length * n_embd * fp
         weight_size = (n_embd * num_local_experts * fp  # gate (replicated)
                      + experts_per_rank * 3 * n_embd * moe_ffn_dim * fp)  # local experts
+        output_size = length * n_embd * fp
+
+    elif layer_name == "shared_expert":
+        # DeepSeek-style always-on shared expert: a dense FFN whose
+        # intermediate width is ``n_shared_experts * moe_intermediate_size``
+        # (NOT the dense ``intermediate_size``). Emitted as one fused MLP
+        # op (gate_up + act + down) in the dense category.
+        n_shared = config.get("n_shared_experts", 1) or 1
+        shared_ffn = n_shared * moe_ffn_dim
+        input_size = length * n_embd * fp
+        weight_size = 3 * n_embd * (shared_ffn // p) * fp  # gate + up + down
         output_size = length * n_embd * fp
 
     # ----------------- LM Head -----------------

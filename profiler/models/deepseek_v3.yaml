@@ -1,0 +1,89 @@
+# DeepSeek-V3 family — class catalog (mixture-of-experts decoder-only LLMs
+# with Multi-head Latent Attention).
+#
+# This catalog covers DeepSeek-V3 / V3-Base / R1 and any variant that
+# instantiates ``DeepseekV3ForCausalLM`` (HF ``model_type: deepseek_v3``).
+# Pick the specific model at the CLI.
+#
+# Two structural features distinguish DeepSeek-V3 from the other MoE
+# families in this directory:
+#
+#   1. Mixed dense/MoE stack. The first ``first_k_dense_replace`` (3)
+#      decoder layers use a plain dense FFN (``intermediate_size``); the
+#      remaining layers use the routed MoE block. The simulator selects
+#      the per-layer MLP via ``_layer_is_dense`` (reading
+#      ``first_k_dense_replace`` / ``moe_layer_freq`` / ``mlp_only_layers``)
+#      and emits ``mlp_dense`` vs ``mlp_moe`` accordingly.
+#   2. Always-on shared expert. Every MoE layer runs one shared expert
+#      (``n_shared_experts``, width ``moe_intermediate_size``) alongside the
+#      routed experts, emitted as the dense ``shared_expert`` op ahead of
+#      ``moe`` in ``mlp_moe``.
+#
+# Multi-head Latent Attention (MLA) collapses into the single
+# token-count-keyed ``attention`` op exactly like MHA/GQA; its distinct
+# cost is captured entirely in the profiled numbers. The compressed-KV
+# cache sizing (kv_lora_rank + qk_rope_head_dim) is handled in
+# memory_model, not here. ``num_experts`` (``n_routed_experts``) / ``top_k``
+# are read from the HF config at engine boot, not declared here.
+#
+# Canonical layer names mirror vLLM's attribute names. NOTE: vLLM currently
+# implements DeepSeek-V3 in ``deepseek_v2.py``; verify the ``vllm:`` class
+# names below against the installed vLLM version before profiling.
+#
+# ``sequence:`` describes the ordered pipeline the simulator's
+# trace_generator walks to emit one iteration. Names must appear in
+# ``catalog`` below. TP ALLREDUCE (after ``o_proj`` / ``down_proj``) and EP
+# ALLTOALL (around ``moe``) are attached by the simulator from cluster
+# config and need not be listed here.
+
+
+sequence:
+  prologue:  [embedding]
+  pre_attn:  [layernorm, qkv_proj, rotary_emb, attention]
+  post_attn: [o_proj, layernorm]
+  mlp_dense: [gate_up_proj, act_fn, down_proj]
+  mlp_moe:   [shared_expert, moe]
+  head:      [final_layernorm, lm_head, sampler]
+
+
+catalog:
+  dense:
+    embedding:
+      vllm: VocabParallelEmbedding
+    layernorm:
+      vllm: RMSNorm
+      within: DeepseekV3DecoderLayer
+      tp_stable: true
+    qkv_proj:
+      vllm: QKVParallelLinear
+    rotary_emb:
+      vllm: RotaryEmbedding
+    o_proj:
+      vllm: RowParallelLinear
+      within: DeepseekV3Attention
+    gate_up_proj:
+      vllm: MergedColumnParallelLinear
+    act_fn:
+      vllm: SiluAndMul
+    down_proj:
+      vllm: RowParallelLinear
+      within: DeepseekV3MLP
+    shared_expert:
+      vllm: DeepseekV3MLP
+      within: DeepseekV3MoE
+    final_layernorm:
+      vllm: RMSNorm
+      within: DeepseekV3ForCausalLM
+      tp_stable: true
+  per_sequence:
+    lm_head:
+      vllm: LogitsProcessor
+    sampler:
+      vllm: Sampler
+      tp_stable: true
+  attention:
+    attention:
+      vllm: Attention
+  moe:
+    moe:
+      vllm: DeepseekV3MoE

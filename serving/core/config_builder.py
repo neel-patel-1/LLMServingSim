@@ -679,12 +679,53 @@ def _create_network_config(network_config_path, instances, link_bw, link_latency
     """
     dims = _compute_network_dims(instances)
     num_dims = len(dims)
-    topology_data = {
-        "topology": FlowStyleList(["FullyConnected"] * num_dims),
-        "npus_count": FlowStyleList(dims),
-        "bandwidth": _normalize_network_dim_values(link_bw, num_dims, "link_bw"),
-        "latency": _normalize_network_dim_values(link_latency, num_dims, "link_latency"),
-    }
+
+    # Per-device scale-up link bandwidth (0.5b HeteroSwitch). A pool P may
+    # declare its aggregate scale-up bandwidth via the optional per-instance
+    # "pool_bw" (gamma_P = nu_P * bw_port, in GB/s); each of the pool's n_P
+    # devices then gets its own link at gamma_P / n_P. When no pool declares
+    # "pool_bw" (homogeneous fabric), the stock single-scalar path below is
+    # emitted UNCHANGED, so existing configs are byte-identical.
+    per_device_bw = []
+    any_pool_bw = False
+    for inst in instances:
+        n_dev = int(inst.get("num_npus", 1) or 1)
+        pool_bw = inst.get("pool_bw")
+        if pool_bw is not None:
+            any_pool_bw = True
+            dev_bw = float(pool_bw) / n_dev  # gamma_P / n_P (per-device link)
+        else:
+            dev_bw = None  # filled in from scalar link_bw below
+        per_device_bw.extend([dev_bw] * n_dev)
+
+    if any_pool_bw:
+        # devices in pools that did not declare pool_bw fall back to link_bw
+        fallback = float(link_bw[0] if isinstance(link_bw, list) else link_bw)
+        per_device_bw = [fallback if b is None else b for b in per_device_bw]
+
+    heterogeneous = any_pool_bw and len(set(per_device_bw)) > 1
+
+    if heterogeneous:
+        # 1-dim flat switch over every device with per-device link bandwidth.
+        # Models the intra-rack scale-up fabric only (see 0.5b precondition).
+        # The scalar "bandwidth" is a required-but-unused-by-HeteroSwitch
+        # representative (peak link); actual timing rides on the per-device
+        # links emitted in "bandwidth_per_device".
+        total_devices = len(per_device_bw)
+        topology_data = {
+            "topology": FlowStyleList(["Switch"]),
+            "npus_count": FlowStyleList([total_devices]),
+            "bandwidth": FlowStyleList([float(max(per_device_bw))]),
+            "latency": _normalize_network_dim_values(link_latency, 1, "link_latency"),
+            "bandwidth_per_device": FlowStyleList([float(b) for b in per_device_bw]),
+        }
+    else:
+        topology_data = {
+            "topology": FlowStyleList(["FullyConnected"] * num_dims),
+            "npus_count": FlowStyleList(dims),
+            "bandwidth": _normalize_network_dim_values(link_bw, num_dims, "link_bw"),
+            "latency": _normalize_network_dim_values(link_latency, num_dims, "link_latency"),
+        }
 
     with open(network_config_path, 'w') as yaml_file:
         yaml.dump(topology_data, yaml_file, default_flow_style=False, sort_keys=False)

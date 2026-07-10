@@ -4,7 +4,7 @@ from .request import *
 from .utils import *
 import pandas as pd
 import yaml
-from .memory_model import calculate_sizes
+from .memory_model import calculate_sizes, _layer_is_dense
 from .gate_function import GateRouter
 from .config_builder import get_device
 from .power_model import PowerModel, total_ring_data
@@ -1186,8 +1186,10 @@ def _emit_post_attn_layers(ctx, bctx, layer_num, lines, power_acc, batch_id_str,
     # Attention post-processing common to dense and MoE.
     _emit_sequence(ctx, bctx, layer_num, _sequence(ctx.perf_db, "post_attn"),
                    lines, power_acc, batch_tag)
-    # MLP: either the dense FFN stack or a single MoE block.
-    if ctx.is_moe:
+    # MLP: either the dense FFN stack or the MoE block. In a mixed stack
+    # (DeepSeek-V3 first_k_dense_replace) the leading layers are dense
+    # even though the model as a whole is MoE, so the choice is per-layer.
+    if ctx.is_moe and not _layer_is_dense(ctx.config, layer_num):
         moe_seq = _sequence(ctx.perf_db, "mlp_moe")
         for layer_name in moe_seq:
             if layer_name == "moe":
@@ -1197,6 +1199,31 @@ def _emit_post_attn_layers(ctx, bctx, layer_num, lines, power_acc, batch_id_str,
     else:
         _emit_sequence(ctx, bctx, layer_num, _sequence(ctx.perf_db, "mlp_dense"),
                        lines, power_acc, batch_tag)
+
+
+def _layer_runs(ctx, num_layers):
+    """Group ``[0, num_layers)`` into consecutive runs that share MLP
+    structure (dense vs MoE), returned as ``(rep_layer_num, count)``.
+
+    A homogeneous stack — every stock dense or MoE model — collapses to a
+    single run covering all layers, preserving the block-copy behavior
+    exactly. DeepSeek-V3-style mixed stacks (``first_k_dense_replace``)
+    split into a leading dense run followed by a MoE run.
+    """
+    if num_layers <= 0:
+        return []
+    if not ctx.is_moe:
+        return [(0, num_layers)]
+    runs = []
+    start = 0
+    cur = _layer_is_dense(ctx.config, 0)
+    for ln in range(1, num_layers):
+        d = _layer_is_dense(ctx.config, ln)
+        if d != cur:
+            runs.append((start, ln - start))
+            start, cur = ln, d
+    runs.append((start, num_layers - start))
+    return runs
 
 
 def _build_transformer_block(ctx, bctx, layer_num, batch_tag, batch_id_str):
@@ -1317,23 +1344,37 @@ def _synthesize_trace(hardware, model, config, tp_size, pp_size, local_ep, ep_to
 
         # Transformer blocks
         num_layers = config['num_hidden_layers']
-        iter_count, copy_count = (num_layers, 1) if block_mode_on else (1, num_layers)
 
-        for layer_num in range(iter_count):
-            block_lines, block_power = _build_transformer_block(ctx, bctx, layer_num, 'NONE', str(batch.batch_id))
-
-            # MoE blocks are only safely replayable when the router
-            # opts into block copy (BALANCED is deterministic; others
-            # carry tiny per-layer variance that block_copy swallows
-            # for the sake of trace-generation speed).
-            can_copy = (not ctx.is_moe or ctx.gate.block_copy) and not block_mode_on
-            if can_copy:
-                for _ in range(copy_count):
-                    f.writelines(block_lines)
-                    block_power.flush(ctx, enable_attn_offloading)
-            else:
+        if block_mode_on:
+            # Emit every layer individually; per-layer dense/MoE MLP
+            # structure is resolved inside _emit_post_attn_layers.
+            for layer_num in range(num_layers):
+                block_lines, block_power = _build_transformer_block(
+                    ctx, bctx, layer_num, 'NONE', str(batch.batch_id))
                 f.writelines(block_lines)
                 block_power.flush(ctx, enable_attn_offloading)
+        else:
+            # Block-copy optimization: build one representative block per
+            # homogeneous run of layers and replicate it. A homogeneous
+            # stack is a single run (== the original whole-model copy);
+            # mixed stacks (DeepSeek-V3 first_k_dense_replace) split into a
+            # dense run + a MoE run.
+            #
+            # MoE blocks are only safely replayable when the router opts
+            # into block copy (BALANCED is deterministic; others carry
+            # tiny per-layer variance that block_copy swallows for the
+            # sake of trace-generation speed).
+            can_copy = (not ctx.is_moe or ctx.gate.block_copy)
+            for rep_layer_num, count in _layer_runs(ctx, num_layers):
+                block_lines, block_power = _build_transformer_block(
+                    ctx, bctx, rep_layer_num, 'NONE', str(batch.batch_id))
+                if can_copy:
+                    for _ in range(count):
+                        f.writelines(block_lines)
+                        block_power.flush(ctx, enable_attn_offloading)
+                else:
+                    f.writelines(block_lines)
+                    block_power.flush(ctx, enable_attn_offloading)
 
         # Final layers
         _emit_final_layers(ctx, bctx, f)
@@ -1395,32 +1436,46 @@ def _synthesize_interleaved_trace(hardware, model, config, tp_size, pp_size, loc
 
         # MIDDLE LAYERS: interleaved post_attn + pre_attn
         middle_layers = num_layers - 1
-        iter_count, copy_count = (middle_layers, 1) if block_mode_on else (1, middle_layers)
 
-        for layer_num in range(iter_count):
+        def _emit_middle_block(rep_layer_num):
             block_lines = []
             block_power = PowerAccumulator([], [], 0, 0)
-
             # Batch1: post_attn(current) + pre_attn(next)
-            _emit_post_attn_layers(ctx, bctx1, layer_num, block_lines, block_power, f"{batches[0].batch_id}.0", 'BATCH_1')
-            _emit_pre_attn_layers(ctx, bctx1, layer_num + 1, block_lines, block_power, 'BATCH_1')
-
+            _emit_post_attn_layers(ctx, bctx1, rep_layer_num, block_lines, block_power, f"{batches[0].batch_id}.0", 'BATCH_1')
+            _emit_pre_attn_layers(ctx, bctx1, rep_layer_num + 1, block_lines, block_power, 'BATCH_1')
             # Batch2: post_attn(current) + pre_attn(next)
-            _emit_post_attn_layers(ctx, bctx2, layer_num, block_lines, block_power, f"{batches[1].batch_id}.1", 'BATCH_2')
-            _emit_pre_attn_layers(ctx, bctx2, layer_num + 1, block_lines, block_power, 'BATCH_2')
+            _emit_post_attn_layers(ctx, bctx2, rep_layer_num, block_lines, block_power, f"{batches[1].batch_id}.1", 'BATCH_2')
+            _emit_pre_attn_layers(ctx, bctx2, rep_layer_num + 1, block_lines, block_power, 'BATCH_2')
+            return block_lines, block_power
 
-            # MoE blocks are only safely replayable when the router
-            # opts into block copy (BALANCED is deterministic; others
-            # carry tiny per-layer variance that block_copy swallows
-            # for the sake of trace-generation speed).
-            can_copy = (not ctx.is_moe or ctx.gate.block_copy) and not block_mode_on
-            if can_copy:
-                for _ in range(copy_count):
-                    f.writelines(block_lines)
-                    block_power.flush(ctx, enable_attn_offloading)
-            else:
+        if block_mode_on:
+            # Emit every middle layer individually; the MLP structure of a
+            # middle block follows its "current" (post_attn) layer, resolved
+            # inside _emit_post_attn_layers.
+            for layer_num in range(middle_layers):
+                block_lines, block_power = _emit_middle_block(layer_num)
                 f.writelines(block_lines)
                 block_power.flush(ctx, enable_attn_offloading)
+        else:
+            # Block-copy optimization split into homogeneous dense/MoE runs
+            # so mixed stacks (DeepSeek-V3) copy the right block per layer.
+            # A homogeneous stack collapses to a single run (== the original
+            # whole-middle copy).
+            #
+            # MoE blocks are only safely replayable when the router opts
+            # into block copy (BALANCED is deterministic; others carry tiny
+            # per-layer variance that block_copy swallows for the sake of
+            # trace-generation speed).
+            can_copy = (not ctx.is_moe or ctx.gate.block_copy)
+            for rep_layer_num, count in _layer_runs(ctx, middle_layers):
+                block_lines, block_power = _emit_middle_block(rep_layer_num)
+                if can_copy:
+                    for _ in range(count):
+                        f.writelines(block_lines)
+                        block_power.flush(ctx, enable_attn_offloading)
+                else:
+                    f.writelines(block_lines)
+                    block_power.flush(ctx, enable_attn_offloading)
 
         # EPILOGUE: last layer post_attn + final layers
         last_lines = []
@@ -1470,10 +1525,13 @@ def generate_trace(batch, hardware, tp_size, pp_size, local_ep, ep_total, pd_typ
     )
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
-    # make trace — accept either the Mistral-style ``num_local_experts``
-    # key or the HF/Qwen3 ``num_experts`` key so both family's configs
-    # resolve to a live GateRouter.
-    num_experts_cfg = config.get("num_local_experts", config.get("num_experts"))
+    # make trace — accept the Mistral-style ``num_local_experts`` key, the
+    # HF/Qwen3 ``num_experts`` key, or the DeepSeek ``n_routed_experts`` key
+    # so every family's config resolves to a live GateRouter.
+    num_experts_cfg = config.get(
+        "num_local_experts",
+        config.get("num_experts", config.get("n_routed_experts")),
+    )
     if num_experts_cfg:
         gate = GateRouter(
             node_id, instance_id, num_experts_cfg,
