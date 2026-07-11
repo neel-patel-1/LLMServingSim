@@ -1,3 +1,4 @@
 [submodule "astra-sim"]
 	path = astra-sim
 	url = git@github.com:neel-patel-1/astra-sim.git
+	branch = main
